@@ -374,8 +374,18 @@ const loader = {
       }, IDLE_MS);
     }, { passive: true });
   },
-  request(tile) { this.queue.add(tile); this.pump(); },
-  withdraw(tile) { this.queue.delete(tile); },
+  request(tile) {
+    this.queue.add(tile);
+    // Spinner from the moment a tile is queued, not just while its
+    // fetch is in flight: queued behind the concurrency cap or the
+    // scroll-idle wait, a tile otherwise sits spinnerless for seconds.
+    if (tile.markPending) tile.markPending();
+    this.pump();
+  },
+  withdraw(tile) {
+    this.queue.delete(tile);
+    if (tile.clearPending) tile.clearPending();
+  },
   pump() {
     if (this.scrolling) return;
     const centre = window.innerHeight / 2;
@@ -432,7 +442,7 @@ class PhotoTile extends HTMLElement {
           border: 2px solid var(--border); border-top-color: var(--accent);
           border-radius: 50%; animation: spin 1s linear infinite;
           opacity: 0; transition: opacity .2s; pointer-events: none; }
-        :host(.loading) .spinner { opacity: 1; }
+        :host(.loading) .spinner, :host(.pending) .spinner { opacity: 1; }
         @keyframes spin { to { transform: rotate(360deg); } }
         img { position: absolute; inset: 0; width: 100%; height: 100%;
           object-fit: cover; opacity: 0; transition: opacity .35s; }
@@ -473,8 +483,15 @@ class PhotoTile extends HTMLElement {
     const r = this.getBoundingClientRect();
     return Math.abs(r.top + r.height / 2 - centre);
   }
+  markPending() {
+    const e = this.entry;
+    if (!e || this.loaded || this.loading) return;
+    if (IMAGE_TYPES.has(e.type) || e.poster) this.classList.add("pending");
+  }
+  clearPending() { this.classList.remove("pending"); }
   startLoad() {
     const e = this.entry;
+    this.clearPending();
     if (!e || this.loaded || this.loading) return;
     // Images load themselves; .mp motion videos load their paired
     // still as poster. Anything else keeps the info card as its tile.
@@ -492,13 +509,21 @@ class PhotoTile extends HTMLElement {
       this.img = img;
       img.onload = () => {
         if (gen !== this.loadGen) return;   // abandoned meanwhile
-        this.loading = false;
-        this.loaded = true;
-        this.classList.remove("loading");
-        this.shadowRoot.appendChild(img);
-        requestAnimationFrame(() => img.classList.add("shown"));
-        loader.active--;
-        loader.pump();
+        // onload means bytes arrived, not pixels ready: a multi-MB
+        // original can take a second+ to decode. Keep the spinner
+        // until decode finishes, then fade in.
+        const finish = () => {
+          if (gen !== this.loadGen) return;
+          this.loading = false;
+          this.loaded = true;
+          this.classList.remove("loading");
+          this.shadowRoot.appendChild(img);
+          requestAnimationFrame(() => img.classList.add("shown"));
+          loader.active--;
+          loader.pump();
+        };
+        if (img.decode) img.decode().then(finish, finish);
+        else finish();
       };
       img.onerror = () => {
         if (gen !== this.loadGen) return;   // abort, not a failure
@@ -530,6 +555,7 @@ class PhotoTile extends HTMLElement {
     tryLoad();
   }
   abandonLoad() {
+    this.clearPending();
     if (!this.loading) return;
     this.loadGen++;                 // handlers become no-ops
     clearTimeout(this.retryTimer);
