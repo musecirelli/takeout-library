@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Photo Library</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='12' fill='%23111318'/%3E%3Ccircle cx='46' cy='18' r='7' fill='%23f2c14e'/%3E%3Cpath d='M6 52 L24 30 L36 42 L44 34 L58 52 Z' fill='%237ab8ff'/%3E%3C/svg%3E">
 <!--
   photoLibraryViewer.html — viewer for a takeout-library library.
 
@@ -84,10 +85,13 @@
    ===================================================================== */
 
 const VIDEO_TYPES = new Set(["mp4","m4v","mov","webm","mkv","avi","mpg",
-  "mpeg","vob","3gp","wmv","flv"]);
+  "mpeg","vob","3gp","wmv","flv","mp"]);
 const IMAGE_TYPES = new Set(["jpg","jpeg","png","gif","webp","bmp","avif",
-  "svg","mp"]);           // .mp = motion-photo JPEG, loads as an image
-const BROWSER_VIDEO = new Set(["mp4","m4v","mov","webm"]);
+  "svg"]);
+// .mp is the MP4 video half of a Pixel motion photo (its still is the
+// sibling .MP.jpg). Chrome sniffs and plays it even when a static
+// server serves the unknown extension as application/octet-stream.
+const BROWSER_VIDEO = new Set(["mp4","m4v","mov","webm","mp"]);
 const DATE_FOLDER_RE = /^Photos from (\d{4})$/;
 
 function tsvUnescape(value) {
@@ -178,6 +182,7 @@ function buildLibrary(indexRows, infoMap) {
       people: info ? info.people : [],
       description: info ? info.description : "",
       albums: [],
+      poster: null,   // for .mp motion videos: paired .MP.jpg path
     };
     if (DATE_FOLDER_RE.test(folder)) {
       const bucket = folderBucket(years, folder);
@@ -211,7 +216,7 @@ function buildLibrary(indexRows, infoMap) {
     bucket.entries.sort((a, b) =>
       (b.taken || 0) - (a.taken || 0) || a.name.localeCompare(b.name));
     bucket.cover = bucket.entries.find(e => IMAGE_TYPES.has(e.type))
-      || bucket.entries[0] || null;
+      || bucket.entries[0] || null;   // .mp covers use poster, set below
     bucket.latest = bucket.entries.reduce(
       (max, e) => Math.max(max, e.taken || 0), 0);
     delete bucket.seen;
@@ -231,7 +236,20 @@ function buildLibrary(indexRows, infoMap) {
       allEntries.push(entry);
     }
   }
+  pairMotionPosters(allEntries);
   return { albums: albumList, years: yearList, noAlbum, allEntries };
+}
+
+/* Motion photos: X.MP is an MP4, X.MP.jpg its still, same folder.
+   Give each .mp entry the still's path as its tile/lightbox poster.
+   Exact-path pairing also covers numbered variants (X(1).MP). */
+function pairMotionPosters(entries) {
+  const paths = new Set(entries.map(e => e.path));
+  for (const entry of entries) {
+    if (entry.type !== "mp") continue;
+    const still = entry.path + ".jpg";
+    if (paths.has(still)) entry.poster = still;
+  }
 }
 
 /* Group entries (already date-sorted desc) into
@@ -316,7 +334,8 @@ function encodePath(path) {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = { parseIndexTsv, parseImageInfoTsv, buildLibrary,
     groupByYearMonth, searchLibrary, filenameDate, formatSize,
-    encodePath, VIDEO_TYPES, IMAGE_TYPES };
+    encodePath, VIDEO_TYPES, IMAGE_TYPES, BROWSER_VIDEO,
+    pairMotionPosters };
 }
 
 /* =====================================================================
@@ -389,6 +408,9 @@ class PhotoTile extends HTMLElement {
     this.loading = false;
     this.loaded = false;
     this.img = null;
+    this.loadGen = 0;       // invalidates stale/abandoned load handlers
+    this.retryTimer = null;
+    this.unavailableNoted = false;
   }
   setEntry(entry) {
     this.entry = entry;
@@ -405,24 +427,27 @@ class PhotoTile extends HTMLElement {
           font-size: .78rem; color: var(--muted); overflow: hidden; }
         .card .name { color: var(--text); font-weight: 600;
           word-break: break-all; }
-        .spinner { margin-top: auto; width: 18px; height: 18px;
+        .spinner { position: absolute; right: .55rem; bottom: .55rem;
+          width: 18px; height: 18px; z-index: 3;
           border: 2px solid var(--border); border-top-color: var(--accent);
           border-radius: 50%; animation: spin 1s linear infinite;
-          opacity: 0; }
+          opacity: 0; transition: opacity .2s; pointer-events: none; }
         :host(.loading) .spinner { opacity: 1; }
         @keyframes spin { to { transform: rotate(360deg); } }
         img { position: absolute; inset: 0; width: 100%; height: 100%;
           object-fit: cover; opacity: 0; transition: opacity .35s; }
         img.shown { opacity: 1; }
-        .badge { position: absolute; right: .45rem; bottom: .45rem;
+        .badge { position: absolute; left: .45rem; bottom: .45rem;
           background: rgba(0,0,0,.65); color: #fff; border-radius: 6px;
           padding: .1rem .45rem; font-size: .75rem; z-index: 2; }
       </style>
       <div class="card">
         <div class="name"></div><div class="meta"></div>
-        <div class="spinner"></div>
       </div>
-      ${VIDEO_TYPES.has(e.type) ? '<div class="badge">▶ video</div>' : ""}`;
+      <div class="spinner"></div>
+      ${VIDEO_TYPES.has(e.type)
+        ? `<div class="badge">▶ ${e.type === "mp" ? "motion" : "video"}</div>`
+        : ""}`;
     this.shadowRoot.querySelector(".name").textContent = e.name;
     this.shadowRoot.querySelector(".meta").textContent = meta;
     this.title = e.name;
@@ -451,43 +476,72 @@ class PhotoTile extends HTMLElement {
   startLoad() {
     const e = this.entry;
     if (!e || this.loaded || this.loading) return;
-    if (!IMAGE_TYPES.has(e.type)) return;  // info card is the tile
+    // Images load themselves; .mp motion videos load their paired
+    // still as poster. Anything else keeps the info card as its tile.
+    const src = IMAGE_TYPES.has(e.type) ? e.path : e.poster;
+    if (!src) return;
     this.loading = true;
     this.classList.add("loading");
-    const img = new Image();
-    img.decoding = "async";
-    img.alt = e.name;
-    this.img = img;
-    img.onload = () => {
-      this.loading = false;
-      this.loaded = true;
-      this.classList.remove("loading");
-      this.shadowRoot.appendChild(img);
-      requestAnimationFrame(() => img.classList.add("shown"));
-      loader.active--;
-      loader.pump();
-    };
-    img.onerror = () => {
-      this.loading = false;
-      this.classList.remove("loading");
-      const meta = this.shadowRoot.querySelector(".meta");
-      if (meta) meta.textContent += " · (preview unavailable)";
-      loader.active--;
-      loader.pump();
-    };
     loader.active++;
-    img.src = encodePath(e.path);
+    const gen = ++this.loadGen;
+    let attempt = 0;
+    const tryLoad = () => {
+      const img = new Image();
+      img.decoding = "async";
+      img.alt = e.name;
+      this.img = img;
+      img.onload = () => {
+        if (gen !== this.loadGen) return;   // abandoned meanwhile
+        this.loading = false;
+        this.loaded = true;
+        this.classList.remove("loading");
+        this.shadowRoot.appendChild(img);
+        requestAnimationFrame(() => img.classList.add("shown"));
+        loader.active--;
+        loader.pump();
+      };
+      img.onerror = () => {
+        if (gen !== this.loadGen) return;   // abort, not a failure
+        // Transient fetch/decode errors (server 200s in the log) used
+        // to brand the tile "(preview unavailable)" forever. Retry
+        // twice with backoff; cache-bust over http(s) only, a query
+        // string would break file:// paths.
+        if (attempt < 2) {
+          attempt++;
+          this.retryTimer = setTimeout(() => {
+            if (gen === this.loadGen) tryLoad();
+          }, attempt * 500);
+          return;
+        }
+        this.loading = false;
+        this.classList.remove("loading");
+        if (!this.unavailableNoted) {
+          this.unavailableNoted = true;
+          const meta = this.shadowRoot.querySelector(".meta");
+          if (meta) meta.textContent += " · (preview unavailable)";
+        }
+        loader.active--;
+        loader.pump();
+      };
+      const bust = attempt && /^https?:$/.test(location.protocol)
+        ? "?retry=" + attempt : "";
+      img.src = encodePath(src) + bust;
+    };
+    tryLoad();
   }
   abandonLoad() {
-    if (this.loading && this.img) {
+    if (!this.loading) return;
+    this.loadGen++;                 // handlers become no-ops
+    clearTimeout(this.retryTimer);
+    if (this.img) {
       this.img.onload = this.img.onerror = null;
-      this.img.src = "";           // abort the fetch/decode
+      this.img.src = "";            // abort the fetch/decode
       this.img = null;
-      this.loading = false;
-      this.classList.remove("loading");
-      loader.active--;
-      loader.pump();
     }
+    this.loading = false;
+    this.classList.remove("loading");
+    loader.active--;
+    loader.pump();
   }
 }
 customElements.define("photo-tile", PhotoTile);
@@ -548,7 +602,9 @@ class AlbumCard extends HTMLElement {
   }
   startLoad() {
     const cover = this.album && this.album.cover;
-    if (!cover || this.coverLoaded || !IMAGE_TYPES.has(cover.type)) return;
+    if (!cover || this.coverLoaded) return;
+    const src = IMAGE_TYPES.has(cover.type) ? cover.path : cover.poster;
+    if (!src) return;
     this.coverLoaded = true;
     loader.active++;
     const img = new Image();
@@ -562,7 +618,7 @@ class AlbumCard extends HTMLElement {
       loader.active--; loader.pump();
     };
     img.onerror = () => { loader.active--; loader.pump(); };
-    img.src = encodePath(cover.path);
+    img.src = encodePath(src);
   }
   abandonLoad() { /* cover loads are small; let them finish */ }
 }
@@ -576,6 +632,8 @@ class LightboxViewer extends HTMLElement {
     this.entries = [];
     this.index = -1;
     this.openState = false;
+    this.closing = false;
+    this.blobUrl = null;
     this.shadowRoot.innerHTML = `
       <style>
         :host { display: none; position: fixed; inset: 0; z-index: 50;
@@ -584,7 +642,7 @@ class LightboxViewer extends HTMLElement {
         .stage { position: absolute; inset: 0; display: flex;
           align-items: center; justify-content: center; }
         img, video { max-width: 96vw; max-height: 92vh; object-fit: contain;
-          transition: transform .32s ease, opacity .32s ease; }
+          will-change: transform, opacity; }
         .placeholder { color: var(--muted); text-align: center;
           padding: 2rem; max-width: 560px; }
         .placeholder .name { color: var(--text); font-weight: 600;
@@ -642,25 +700,95 @@ class LightboxViewer extends HTMLElement {
     this.render(fromRect);
   }
   close() {
-    this.openState = false;
-    this.classList.remove("open");
-    this.shadowRoot.querySelector(".stage").innerHTML = "";
-    this.dispatchEvent(new CustomEvent("lightbox-close",
-      { bubbles: true, composed: true }));
+    if (!this.openState || this.closing) return;
+    this.closing = true;
+    const media = this.shadowRoot.querySelector(".stage img, .stage video");
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      this.openState = false;
+      this.closing = false;
+      this.classList.remove("open");
+      this.shadowRoot.querySelector(".stage").innerHTML = "";
+      this.revokeBlob();
+      this.dispatchEvent(new CustomEvent("lightbox-close",
+        { bubbles: true, composed: true }));
+    };
+    // Shrink/fade out instead of vanishing; instant if no media.
+    if (media && media.animate) {
+      this.animate(
+        [{ opacity: 1 }, { opacity: 0 }], { duration: 180, easing: "ease-in" });
+      const anim = media.animate(
+        [{ transform: "scale(1)", opacity: 1 },
+         { transform: "scale(.92)", opacity: 0 }],
+        { duration: 180, easing: "ease-in" });
+      anim.onfinish = finish;
+      setTimeout(finish, 260);   // safety if animation is interrupted
+    } else finish();
+  }
+  revokeBlob() {
+    if (this.blobUrl) { URL.revokeObjectURL(this.blobUrl); this.blobUrl = null; }
   }
   step(delta) {
     const next = this.index + delta;
     if (next < 0 || next >= this.entries.length) return;
     this.index = next;
-    this.render(null);
+    this.render(null, delta);
   }
   togglePanel() {
     this.shadowRoot.querySelector(".panel").classList.toggle("shown");
   }
-  render(fromRect) {
+  /* Scale the media up from the tile's rect to full view (FLIP via
+     Web Animations API). Runs once the media has real dimensions --
+     immediately for cached images, on load/metadata otherwise. The
+     old CSS-transition version set the start transform and cleared
+     it next frame, which browsers often coalesced into no motion. */
+  animateIn(media, fromRect, stepDelta) {
+    if (!media.animate) return;
+    const run = () => {
+      if (!media.isConnected) return;
+      const target = media.getBoundingClientRect();
+      if (!target.width) return;
+      let frames;
+      if (fromRect) {
+        const dx = fromRect.left + fromRect.width / 2
+          - (target.left + target.width / 2);
+        const dy = fromRect.top + fromRect.height / 2
+          - (target.top + target.height / 2);
+        const scale = Math.max(fromRect.width / target.width, 0.05);
+        frames = [
+          { transform: `translate(${dx}px, ${dy}px) scale(${scale})`,
+            opacity: 0.85 },
+          { transform: "translate(0, 0) scale(1)", opacity: 1 },
+        ];
+      } else if (stepDelta) {
+        frames = [
+          { transform: `translateX(${stepDelta * 36}px)`, opacity: 0 },
+          { transform: "translateX(0)", opacity: 1 },
+        ];
+      } else {
+        frames = [
+          { transform: "scale(.96)", opacity: 0 },
+          { transform: "scale(1)", opacity: 1 },
+        ];
+      }
+      media.animate(frames,
+        { duration: fromRect ? 350 : 220, easing: "cubic-bezier(.2,.8,.25,1)" });
+    };
+    if (media.tagName === "IMG") {
+      if (media.complete && media.naturalWidth) requestAnimationFrame(run);
+      else media.addEventListener("load", run, { once: true });
+    } else {
+      if (media.readyState >= 1) requestAnimationFrame(run);
+      else media.addEventListener("loadedmetadata", run, { once: true });
+    }
+  }
+  render(fromRect, stepDelta) {
     const entry = this.entries[this.index];
     const stage = this.shadowRoot.querySelector(".stage");
     stage.innerHTML = "";
+    this.revokeBlob();
     let media = null;
     if (IMAGE_TYPES.has(entry.type)) {
       media = document.createElement("img");
@@ -670,7 +798,25 @@ class LightboxViewer extends HTMLElement {
       media = document.createElement("video");
       media.controls = true;
       media.autoplay = true;
+      media.playsInline = true;
+      if (entry.poster) media.poster = encodePath(entry.poster);
       media.src = encodePath(entry.path);
+      if (entry.type === "mp") {
+        // Chrome sniffs .MP (MP4) fine even as octet-stream; stricter
+        // engines may refuse the unknown extension, so on error retry
+        // once via a typed blob URL.
+        media.addEventListener("error", async () => {
+          if (this.blobUrl || !this.openState) return;
+          try {
+            const res = await fetch(encodePath(entry.path));
+            const blob = await res.blob();
+            this.blobUrl = URL.createObjectURL(
+              new Blob([blob], { type: "video/mp4" }));
+            media.src = this.blobUrl;
+            media.play().catch(() => {});
+          } catch (e) { /* placeholder text below stays reachable */ }
+        }, { once: true });
+      }
     } else {
       const box = document.createElement("div");
       box.className = "placeholder";
@@ -681,27 +827,14 @@ class LightboxViewer extends HTMLElement {
       box.querySelector(".name").textContent = entry.name;
       box.querySelector("a").href = encodePath(entry.path);
       stage.appendChild(box);
+      if (box.animate) box.animate(
+        [{ opacity: 0, transform: "scale(.96)" },
+         { opacity: 1, transform: "scale(1)" }],
+        { duration: 220, easing: "ease-out" });
     }
     if (media) {
       stage.appendChild(media);
-      if (fromRect && media.tagName === "IMG") {
-        // FLIP: start at the tile's rect, animate to natural place.
-        media.style.opacity = "0";
-        media.addEventListener("load", () => {
-          const target = media.getBoundingClientRect();
-          const dx = fromRect.left + fromRect.width / 2
-            - (target.left + target.width / 2);
-          const dy = fromRect.top + fromRect.height / 2
-            - (target.top + target.height / 2);
-          const scale = Math.max(fromRect.width / target.width, 0.05);
-          media.style.transform =
-            `translate(${dx}px, ${dy}px) scale(${scale})`;
-          media.style.opacity = "1";
-          requestAnimationFrame(() => {
-            media.style.transform = "";
-          });
-        }, { once: true });
-      }
+      this.animateIn(media, fromRect, stepDelta);
     }
     const panel = this.shadowRoot.querySelector(".panel");
     const rows = [

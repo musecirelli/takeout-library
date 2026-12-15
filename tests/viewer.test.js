@@ -97,8 +97,11 @@ test("viewer defines its web components, no external resources", () => {
   for (const tag of ["album-card", "photo-tile", "lightbox-viewer"]) {
     assert.ok(html.includes(`customElements.define("${tag}"`), tag);
   }
-  assert.ok(!/https?:\/\//.test(html.replace(/<!--[\s\S]*?-->/, "")),
-    "no external URLs");
+  // Strip comments and data URIs (favicon SVG xmlns is an identifier,
+  // not a fetched URL) before checking for external resources.
+  const stripped = html.replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/data:image\/svg\+xml,[^"]*/g, "data:,");
+  assert.ok(!/https?:\/\//.test(stripped), "no external URLs");
   // Regression: month plan items carry `label`, not `month` (rendered
   // "Invalid Date" headings when appendBatch read item.month).
   assert.ok(!html.includes("item.month"), "no item.month reads");
@@ -106,4 +109,43 @@ test("viewer defines its web components, no external resources", () => {
   // shown-state across close/reopen.
   assert.ok(/open\(entries, index, fromRect\) \{[^}]*classList\.remove\("shown"\)/s
     .test(html), "panel resets on lightbox open");
+});
+
+test(".mp is motion video, paired with .MP.jpg poster", () => {
+  assert.ok(V.VIDEO_TYPES.has("mp") && V.BROWSER_VIDEO.has("mp"));
+  assert.ok(!V.IMAGE_TYPES.has("mp"));
+  const idx = [
+    "Google Photos/Album/PXL_1.MP\tm1",
+    "Google Photos/Album/PXL_1.MP.jpg\ts1",
+    "Google Photos/Album/PXL_2.MP\tm2",
+    "Google Photos/Album/PXL_3(1).MP\tm3",
+    "Google Photos/Album/PXL_3(1).MP.jpg\ts3",
+  ].join("\n");
+  const info = [
+    "m1\t4000000\t1700000000\tmp\t\t",
+    "s1\t6000000\t1700000000\tjpg\t\t",
+    "m2\t4000000\t1700000000\tmp\t\t",
+    "m3\t4000000\t1700000000\tmp\t\t",
+    "s3\t6000000\t1700000000\tjpg\t\t",
+  ].join("\n");
+  const lib = V.buildLibrary(V.parseIndexTsv(idx), V.parseImageInfoTsv(info));
+  const byHash = Object.fromEntries(
+    lib.albums[0].entries.map(e => [e.hash, e]));
+  assert.strictEqual(byHash.m1.poster,
+    "Google Photos/Album/PXL_1.MP.jpg");
+  assert.strictEqual(byHash.m2.poster, null);       // unpaired: info card
+  assert.strictEqual(byHash.m3.poster,
+    "Google Photos/Album/PXL_3(1).MP.jpg");          // numbered variant
+  assert.strictEqual(byHash.s1.poster, null);
+});
+
+test("favicon baked in, spinner lower-right, tile retry", () => {
+  assert.ok(/<link rel="icon" href="data:image\/svg\+xml,/.test(html),
+    "data-URI favicon");
+  assert.ok(/\.spinner \{ position: absolute; right: [^;]+; bottom: /.test(html),
+    "spinner absolute lower-right");
+  assert.ok(html.includes("attempt < 2"), "tile load retries twice");
+  assert.ok(html.includes("unavailableNoted"), "unavailable note once");
+  assert.ok(html.includes("media.animate(frames"),
+    "lightbox open uses Web Animations API");
 });
