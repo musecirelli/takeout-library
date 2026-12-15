@@ -635,6 +635,9 @@ class LightboxViewer extends HTMLElement {
     this.entries = entries;
     this.index = index;
     this.openState = true;
+    // Metadata panel starts hidden on every open; leaving it shown
+    // across close/reopen leaked the previous photo's panel state.
+    this.shadowRoot.querySelector(".panel").classList.remove("shown");
     this.classList.add("open");
     this.render(fromRect);
   }

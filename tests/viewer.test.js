@@ -102,4 +102,8 @@ test("viewer defines its web components, no external resources", () => {
   // Regression: month plan items carry `label`, not `month` (rendered
   // "Invalid Date" headings when appendBatch read item.month).
   assert.ok(!html.includes("item.month"), "no item.month reads");
+  // Regression: lightbox metadata panel must reset on open, not leak
+  // shown-state across close/reopen.
+  assert.ok(/open\(entries, index, fromRect\) \{[^}]*classList\.remove\("shown"\)/s
+    .test(html), "panel resets on lightbox open");
 });
