@@ -816,8 +816,8 @@ function appendBatch() {
       state.grid = null;
     } else if (item.kind === "month") {
       const h = el("h3", "section-month");
-      const label = item.month === "unknown" ? "Unknown month"
-        : new Date(item.month + "-01T00:00:00Z").toLocaleDateString(
+      const label = item.label === "unknown" ? "Unknown month"
+        : new Date(item.label + "-01T00:00:00Z").toLocaleDateString(
             undefined, { month: "long", year: "numeric", timeZone: "UTC" });
       const a = el("a", "", label);
       a.href = state.routeBase + "/" + encodeURIComponent(item.label);

@@ -99,4 +99,7 @@ test("viewer defines its web components, no external resources", () => {
   }
   assert.ok(!/https?:\/\//.test(html.replace(/<!--[\s\S]*?-->/, "")),
     "no external URLs");
+  // Regression: month plan items carry `label`, not `month` (rendered
+  // "Invalid Date" headings when appendBatch read item.month).
+  assert.ok(!html.includes("item.month"), "no item.month reads");
 });
