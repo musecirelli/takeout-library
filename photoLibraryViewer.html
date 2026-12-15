@@ -590,7 +590,15 @@ class AlbumCard extends HTMLElement {
         :host(:hover) { border-color: var(--accent); }
         .cover { aspect-ratio: 4/3; background: var(--surface-2);
           display: flex; align-items: center; justify-content: center;
-          color: var(--muted); font-size: 2rem; overflow: hidden; }
+          color: var(--muted); font-size: 2rem; overflow: hidden;
+          position: relative; }
+        .spinner { position: absolute; right: .55rem; bottom: .55rem;
+          width: 18px; height: 18px; z-index: 2;
+          border: 2px solid var(--border); border-top-color: var(--accent);
+          border-radius: 50%; animation: spin 1s linear infinite;
+          opacity: 0; transition: opacity .2s; }
+        :host(.loading) .spinner, :host(.pending) .spinner { opacity: 1; }
+        @keyframes spin { to { transform: rotate(360deg); } }
         .cover img { width: 100%; height: 100%; object-fit: cover;
           opacity: 0; transition: opacity .35s; }
         .cover img.shown { opacity: 1; }
@@ -599,7 +607,7 @@ class AlbumCard extends HTMLElement {
           text-overflow: ellipsis; }
         .count { color: var(--muted); font-size: .85rem; }
       </style>
-      <div class="cover">▦</div>
+      <div class="cover"><span class="glyph">▦</span><div class="spinner"></div></div>
       <div class="body"><div class="name"></div>
       <div class="count"></div></div>`;
     this.shadowRoot.querySelector(".name").textContent = album.name;
@@ -626,27 +634,48 @@ class AlbumCard extends HTMLElement {
     const r = this.getBoundingClientRect();
     return Math.abs(r.top + r.height / 2 - centre);
   }
+  markPending() {
+    const cover = this.album && this.album.cover;
+    if (!cover || this.coverLoaded || this.coverLoading) return;
+    if (IMAGE_TYPES.has(cover.type) || cover.poster)
+      this.classList.add("pending");
+  }
+  clearPending() { this.classList.remove("pending"); }
   startLoad() {
     const cover = this.album && this.album.cover;
-    if (!cover || this.coverLoaded) return;
+    this.clearPending();
+    if (!cover || this.coverLoaded || this.coverLoading) return;
     const src = IMAGE_TYPES.has(cover.type) ? cover.path : cover.poster;
     if (!src) return;
-    this.coverLoaded = true;
+    this.coverLoading = true;
+    this.classList.add("loading");
     loader.active++;
     const img = new Image();
     img.decoding = "async";
     img.alt = "";
     img.onload = () => {
-      const box = this.shadowRoot.querySelector(".cover");
-      box.textContent = "";
-      box.appendChild(img);
-      requestAnimationFrame(() => img.classList.add("shown"));
+      const finish = () => {
+        this.coverLoading = false;
+        this.coverLoaded = true;
+        this.classList.remove("loading");
+        const box = this.shadowRoot.querySelector(".cover");
+        const glyph = box.querySelector(".glyph");
+        if (glyph) glyph.remove();
+        box.appendChild(img);
+        requestAnimationFrame(() => img.classList.add("shown"));
+        loader.active--; loader.pump();
+      };
+      if (img.decode) img.decode().then(finish, finish);
+      else finish();
+    };
+    img.onerror = () => {
+      this.coverLoading = false;
+      this.classList.remove("loading");
       loader.active--; loader.pump();
     };
-    img.onerror = () => { loader.active--; loader.pump(); };
     img.src = encodePath(src);
   }
-  abandonLoad() { /* cover loads are small; let them finish */ }
+  abandonLoad() { this.clearPending(); /* let an in-flight cover finish */ }
 }
 customElements.define("album-card", AlbumCard);
 
