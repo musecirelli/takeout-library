@@ -1,0 +1,1021 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Photo Library</title>
+<!--
+  photoLibraryViewer.html — viewer for a takeout-library library.
+
+  No build step, no thumbnails, no external resources. Content is
+  generated at runtime from index.tsv (path -> sha256) joined with
+  imageInfo.tsv (hash -> size/taken/type/people/description) on hash.
+
+  Hosted: place this file in the library root and serve the library
+  directory with any static server that follows symlinks; the TSVs are
+  fetched relative to this file.
+  Not hosted (file://): browsers block fetching local files, so the
+  page asks you to drop/pick index.tsv and imageInfo.tsv. Image paths
+  are resolved relative to this file, so keep it in the library root.
+
+  Tiles show a metadata info card and only load the original image
+  once scrolling has stopped and the tile is in or near the viewport.
+-->
+<style>
+  :root {
+    --bg: #111318; --surface: #1b1e26; --surface-2: #232733;
+    --text: #e8eaf0; --muted: #9aa1b1; --accent: #7ab8ff;
+    --border: #2c303d; --radius: 10px;
+    color-scheme: dark;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  a { color: var(--accent); text-decoration: none; }
+  button { background: var(--surface-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: .45rem .8rem; cursor: pointer; font: inherit; }
+  button:hover { border-color: var(--accent); }
+  header.bar { position: sticky; top: 0; z-index: 20; display: flex;
+    align-items: center; gap: .8rem; padding: .7rem 1rem;
+    background: color-mix(in srgb, var(--bg) 88%, transparent);
+    backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); }
+  header.bar h1 { font-size: 1.15rem; margin: 0; font-weight: 600;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  header.bar .spacer { flex: 1; }
+  header.bar input[type="search"] { background: var(--surface);
+    color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: .45rem .7rem; font: inherit;
+    min-width: min(320px, 45vw); }
+  main { padding: 1rem; max-width: 1800px; margin: 0 auto; }
+  .status { color: var(--muted); padding: 2rem 1rem; text-align: center; }
+  .dropzone { border: 2px dashed var(--border); border-radius: var(--radius);
+    padding: 3rem 1.5rem; text-align: center; color: var(--muted);
+    margin: 3rem auto; max-width: 640px; }
+  .dropzone.drag { border-color: var(--accent); color: var(--text); }
+  .albums { display: grid; gap: 1rem;
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+  .section-year { margin: 1.6rem 0 .2rem; font-size: 1.5rem; }
+  .section-month { margin: 1.1rem 0 .5rem; font-size: 1.05rem;
+    color: var(--muted); font-weight: 600; }
+  .section-year a, .section-month a { color: inherit; }
+  .section-year a:hover, .section-month a:hover { color: var(--accent); }
+  .grid { display: grid; gap: 4px;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+  @media (max-width: 640px) {
+    .grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); }
+    .albums { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+  }
+  .sentinel { height: 1px; }
+  .tabs { display: flex; gap: .5rem; }
+  .tabs button[aria-pressed="true"] { border-color: var(--accent);
+    color: var(--accent); }
+</style>
+</head>
+<body>
+<header class="bar" id="bar"></header>
+<main id="main"><p class="status">Loading library index…</p></main>
+<lightbox-viewer id="lightbox"></lightbox-viewer>
+
+<script>
+"use strict";
+/* =====================================================================
+   Pure data logic (also exercised by tests/viewer.test.js under Node).
+   ===================================================================== */
+
+const VIDEO_TYPES = new Set(["mp4","m4v","mov","webm","mkv","avi","mpg",
+  "mpeg","vob","3gp","wmv","flv"]);
+const IMAGE_TYPES = new Set(["jpg","jpeg","png","gif","webp","bmp","avif",
+  "svg","mp"]);           // .mp = motion-photo JPEG, loads as an image
+const BROWSER_VIDEO = new Set(["mp4","m4v","mov","webm"]);
+const DATE_FOLDER_RE = /^Photos from (\d{4})$/;
+
+function tsvUnescape(value) {
+  return value.replace(/\\(.)/g, (m, c) =>
+    ({ t: "\t", n: "\n", r: "\r", "\\": "\\" }[c] || c));
+}
+
+function parseIndexTsv(text) {
+  const rows = [];
+  for (const line of text.split("\n")) {
+    if (!line || line.startsWith("#")) continue;
+    const tab = line.indexOf("\t");
+    if (tab < 0) continue;
+    rows.push({ path: line.slice(0, tab), hash: line.slice(tab + 1).trim() });
+  }
+  return rows;
+}
+
+function parseImageInfoTsv(text) {
+  const info = new Map();
+  for (const line of text.split("\n")) {
+    if (!line || line.startsWith("#")) continue;
+    const f = line.split("\t").map(tsvUnescape);
+    if (f.length < 6) continue;
+    info.set(f[0], {
+      hash: f[0],
+      size: f[1] === "" ? null : Number(f[1]),
+      taken: f[2] === "" ? null : Number(f[2]),
+      type: f[3],
+      people: f[4] ? f[4].split(";").filter(Boolean) : [],
+      description: f[5] || "",
+    });
+  }
+  return info;
+}
+
+function filenameDate(name) {
+  // PXL_20221223_..., IMG_20220101..., 20220101_..., 2022-01-01...
+  const m = name.match(/(20\d\d|19\d\d)-?(0[1-9]|1[0-2])-?([0-3]\d)/);
+  if (!m) return null;
+  const day = Number(m[3]);
+  if (day < 1 || day > 31) return null;
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, day) / 1000;
+}
+
+function entryType(path, info) {
+  if (info && info.type) return info.type;
+  const name = path.split("/").pop();
+  const dot = name.lastIndexOf(".");
+  return dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
+}
+
+/* Build the library model from index rows + imageInfo map.
+   Returns { albums, years, noAlbum, entriesByHash, allEntries } where
+   albums/years are arrays of { name, entries, cover, latest } and each
+   entry is { path, hash, folder, name, type, size, taken, people,
+   description, albums[] }. Media only: .json rows never become entries.
+   Within one folder, duplicate content collapses to its first entry. */
+function buildLibrary(indexRows, infoMap) {
+  const albums = new Map();   // name -> {name, entries, seen:Set}
+  const years = new Map();
+  const hashAlbums = new Map(); // hash -> Set(album name)
+  const dateEntries = [];       // entries from Photos from YYYY folders
+
+  function folderBucket(map, name) {
+    let bucket = map.get(name);
+    if (!bucket) {
+      bucket = { name, entries: [], seen: new Set() };
+      map.set(name, bucket);
+    }
+    return bucket;
+  }
+
+  for (const row of indexRows) {
+    const parts = row.path.split("/");
+    const name = parts[parts.length - 1];
+    const info = infoMap.get(row.hash) || null;
+    const type = entryType(row.path, info);
+    if (type === "json") continue;
+    // Tree paths are "Google Photos/<folder>/<file...>"; tolerate a
+    // missing prefix by treating the first component as the folder.
+    const folder = parts.length >= 3 && parts[0] === "Google Photos"
+      ? parts[1] : (parts.length >= 2 ? parts[0] : "");
+    const entry = {
+      path: row.path, hash: row.hash, folder, name, type,
+      size: info ? info.size : null,
+      taken: (info && info.taken) || filenameDate(name),
+      people: info ? info.people : [],
+      description: info ? info.description : "",
+      albums: [],
+    };
+    if (DATE_FOLDER_RE.test(folder)) {
+      const bucket = folderBucket(years, folder);
+      if (!bucket.seen.has(row.hash)) {
+        bucket.seen.add(row.hash);
+        bucket.entries.push(entry);
+        dateEntries.push(entry);
+      }
+    } else if (folder) {
+      const bucket = folderBucket(albums, folder);
+      if (!bucket.seen.has(row.hash)) {
+        bucket.seen.add(row.hash);
+        bucket.entries.push(entry);
+      }
+      if (!hashAlbums.has(row.hash)) hashAlbums.set(row.hash, new Set());
+      hashAlbums.get(row.hash).add(folder);
+    }
+  }
+
+  // No Album: content that occurs only in date folders.
+  const noAlbumEntries = [];
+  const noAlbumSeen = new Set();
+  for (const entry of dateEntries) {
+    if (!hashAlbums.has(entry.hash) && !noAlbumSeen.has(entry.hash)) {
+      noAlbumSeen.add(entry.hash);
+      noAlbumEntries.push(entry);
+    }
+  }
+
+  function finish(bucket) {
+    bucket.entries.sort((a, b) =>
+      (b.taken || 0) - (a.taken || 0) || a.name.localeCompare(b.name));
+    bucket.cover = bucket.entries.find(e => IMAGE_TYPES.has(e.type))
+      || bucket.entries[0] || null;
+    bucket.latest = bucket.entries.reduce(
+      (max, e) => Math.max(max, e.taken || 0), 0);
+    delete bucket.seen;
+    return bucket;
+  }
+
+  const albumList = [...albums.values()].map(finish);
+  const yearList = [...years.values()].map(finish)
+    .sort((a, b) => b.name.localeCompare(a.name));
+  const noAlbum = finish({ name: "No Album", entries: noAlbumEntries });
+
+  // Annotate each entry with the albums its content belongs to.
+  const allEntries = [];
+  for (const bucket of [...albumList, ...yearList]) {
+    for (const entry of bucket.entries) {
+      entry.albums = [...(hashAlbums.get(entry.hash) || [])].sort();
+      allEntries.push(entry);
+    }
+  }
+  return { albums: albumList, years: yearList, noAlbum, allEntries };
+}
+
+/* Group entries (already date-sorted desc) into
+   [{ year, months: [{ month, entries }] }], unknown dates last under
+   year "Unknown date". Empty sections never appear. */
+function groupByYearMonth(entries) {
+  const years = [];
+  const byKey = new Map();
+  for (const entry of entries) {
+    let yearKey, monthKey;
+    if (entry.taken) {
+      const d = new Date(entry.taken * 1000);
+      yearKey = String(d.getUTCFullYear());
+      monthKey = yearKey + "-" + String(d.getUTCMonth() + 1).padStart(2, "0");
+    } else {
+      yearKey = "Unknown date";
+      monthKey = "unknown";
+    }
+    let year = byKey.get(yearKey);
+    if (!year) {
+      year = { year: yearKey, months: [], monthMap: new Map() };
+      byKey.set(yearKey, year);
+      years.push(year);
+    }
+    let month = year.monthMap.get(monthKey);
+    if (!month) {
+      month = { month: monthKey, entries: [] };
+      year.monthMap.set(monthKey, month);
+      year.months.push(month);
+    }
+    month.entries.push(entry);
+  }
+  for (const year of years) delete year.monthMap;
+  return years;
+}
+
+function searchLibrary(library, query) {
+  const q = query.trim().toLowerCase();
+  if (!q) return [];
+  const dateMatch = q.match(/^(\d{4})(?:-(\d{2}))?$/);
+  const seen = new Set();
+  const results = [];
+  for (const entry of library.allEntries) {
+    if (seen.has(entry.hash)) continue;
+    let hit = false;
+    if (dateMatch && entry.taken) {
+      const d = new Date(entry.taken * 1000);
+      hit = d.getUTCFullYear() === Number(dateMatch[1]) &&
+        (!dateMatch[2] || d.getUTCMonth() + 1 === Number(dateMatch[2]));
+    }
+    if (!hit) {
+      hit = entry.name.toLowerCase().includes(q)
+        || entry.folder.toLowerCase().includes(q)
+        || entry.description.toLowerCase().includes(q)
+        || entry.people.some(p => p.toLowerCase().includes(q));
+    }
+    if (hit) { seen.add(entry.hash); results.push(entry); }
+  }
+  results.sort((a, b) => (b.taken || 0) - (a.taken || 0));
+  return results;
+}
+
+function formatSize(bytes) {
+  if (bytes == null) return "";
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1024 ** 2) return (bytes / 1024).toFixed(0) + " KB";
+  if (bytes < 1024 ** 3) return (bytes / 1024 ** 2).toFixed(1) + " MB";
+  return (bytes / 1024 ** 3).toFixed(2) + " GB";
+}
+
+function formatDate(epoch) {
+  if (!epoch) return "Unknown date";
+  return new Date(epoch * 1000).toLocaleDateString(undefined, {
+    year: "numeric", month: "short", day: "numeric", timeZone: "UTC",
+  });
+}
+
+function encodePath(path) {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = { parseIndexTsv, parseImageInfoTsv, buildLibrary,
+    groupByYearMonth, searchLibrary, filenameDate, formatSize,
+    encodePath, VIDEO_TYPES, IMAGE_TYPES };
+}
+
+/* =====================================================================
+   Browser UI. Guarded so Node tests can load the logic above.
+   ===================================================================== */
+if (typeof document !== "undefined" && typeof customElements !== "undefined") {
+
+/* ---- scroll-aware image loading ------------------------------------
+   Tiles register interest; loads start only when scrolling has been
+   stopped for IDLE_MS, at most MAX_CONCURRENT at a time, nearest the
+   viewport centre first. A tile flung out of view before its load
+   starts is dropped from the queue; one already loading far away is
+   aborted. No thumbnails: the original is the tile image. */
+const IDLE_MS = 150;
+const MAX_CONCURRENT = 6;
+const loader = {
+  queue: new Set(),       // tiles waiting to load
+  active: 0,
+  idleTimer: null,
+  scrolling: false,
+  lastY: window.scrollY,
+  lastT: performance.now(),
+
+  init() {
+    window.addEventListener("scroll", () => {
+      const now = performance.now();
+      const dy = Math.abs(window.scrollY - this.lastY);
+      const dt = Math.max(now - this.lastT, 1);
+      this.lastY = window.scrollY;
+      this.lastT = now;
+      if (dy / dt > 0.05) this.scrolling = true;   // px per ms
+      clearTimeout(this.idleTimer);
+      this.idleTimer = setTimeout(() => {
+        this.scrolling = false;
+        this.pump();
+      }, IDLE_MS);
+    }, { passive: true });
+  },
+  request(tile) { this.queue.add(tile); this.pump(); },
+  withdraw(tile) { this.queue.delete(tile); },
+  pump() {
+    if (this.scrolling) return;
+    const centre = window.innerHeight / 2;
+    const ready = [...this.queue]
+      .filter(t => t.isConnected && t.nearViewport())
+      .sort((a, b) => a.centreDistance(centre) - b.centreDistance(centre));
+    for (const tile of ready) {
+      if (this.active >= MAX_CONCURRENT) break;
+      this.queue.delete(tile);
+      tile.startLoad();
+    }
+  },
+};
+loader.init();
+
+const tileObserver = new IntersectionObserver((records) => {
+  for (const record of records) {
+    const tile = record.target;
+    if (record.isIntersecting) loader.request(tile);
+    else { loader.withdraw(tile); tile.abandonLoad(); }
+  }
+}, { rootMargin: "60% 0px" });
+
+/* ---- <photo-tile> -------------------------------------------------- */
+class PhotoTile extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this.entry = null;
+    this.loading = false;
+    this.loaded = false;
+    this.img = null;
+  }
+  setEntry(entry) {
+    this.entry = entry;
+    const e = entry;
+    const meta = [formatDate(e.taken), formatSize(e.size),
+      e.type.toUpperCase(), e.people.join(", ")].filter(Boolean).join(" · ");
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host { display: block; aspect-ratio: 1; position: relative;
+          background: var(--surface); border-radius: 6px; overflow: hidden;
+          cursor: pointer; }
+        .card { position: absolute; inset: 0; padding: .6rem;
+          display: flex; flex-direction: column; gap: .3rem;
+          font-size: .78rem; color: var(--muted); overflow: hidden; }
+        .card .name { color: var(--text); font-weight: 600;
+          word-break: break-all; }
+        .spinner { margin-top: auto; width: 18px; height: 18px;
+          border: 2px solid var(--border); border-top-color: var(--accent);
+          border-radius: 50%; animation: spin 1s linear infinite;
+          opacity: 0; }
+        :host(.loading) .spinner { opacity: 1; }
+        @keyframes spin { to { transform: rotate(360deg); } }
+        img { position: absolute; inset: 0; width: 100%; height: 100%;
+          object-fit: cover; opacity: 0; transition: opacity .35s; }
+        img.shown { opacity: 1; }
+        .badge { position: absolute; right: .45rem; bottom: .45rem;
+          background: rgba(0,0,0,.65); color: #fff; border-radius: 6px;
+          padding: .1rem .45rem; font-size: .75rem; z-index: 2; }
+      </style>
+      <div class="card">
+        <div class="name"></div><div class="meta"></div>
+        <div class="spinner"></div>
+      </div>
+      ${VIDEO_TYPES.has(e.type) ? '<div class="badge">▶ video</div>' : ""}`;
+    this.shadowRoot.querySelector(".name").textContent = e.name;
+    this.shadowRoot.querySelector(".meta").textContent = meta;
+    this.title = e.name;
+    this.addEventListener("click", () => {
+      this.dispatchEvent(new CustomEvent("tile-open", {
+        bubbles: true, composed: true,
+        detail: { entry: this.entry, tile: this },
+      }));
+    });
+  }
+  connectedCallback() { tileObserver.observe(this); }
+  disconnectedCallback() {
+    tileObserver.unobserve(this);
+    loader.withdraw(this);
+    this.abandonLoad();
+  }
+  nearViewport() {
+    const r = this.getBoundingClientRect();
+    return r.bottom > -window.innerHeight * 0.6
+      && r.top < window.innerHeight * 1.6;
+  }
+  centreDistance(centre) {
+    const r = this.getBoundingClientRect();
+    return Math.abs(r.top + r.height / 2 - centre);
+  }
+  startLoad() {
+    const e = this.entry;
+    if (!e || this.loaded || this.loading) return;
+    if (!IMAGE_TYPES.has(e.type)) return;  // info card is the tile
+    this.loading = true;
+    this.classList.add("loading");
+    const img = new Image();
+    img.decoding = "async";
+    img.alt = e.name;
+    this.img = img;
+    img.onload = () => {
+      this.loading = false;
+      this.loaded = true;
+      this.classList.remove("loading");
+      this.shadowRoot.appendChild(img);
+      requestAnimationFrame(() => img.classList.add("shown"));
+      loader.active--;
+      loader.pump();
+    };
+    img.onerror = () => {
+      this.loading = false;
+      this.classList.remove("loading");
+      const meta = this.shadowRoot.querySelector(".meta");
+      if (meta) meta.textContent += " · (preview unavailable)";
+      loader.active--;
+      loader.pump();
+    };
+    loader.active++;
+    img.src = encodePath(e.path);
+  }
+  abandonLoad() {
+    if (this.loading && this.img) {
+      this.img.onload = this.img.onerror = null;
+      this.img.src = "";           // abort the fetch/decode
+      this.img = null;
+      this.loading = false;
+      this.classList.remove("loading");
+      loader.active--;
+      loader.pump();
+    }
+  }
+}
+customElements.define("photo-tile", PhotoTile);
+
+/* ---- <album-card> --------------------------------------------------- */
+class AlbumCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this.album = null;
+    this.coverLoaded = false;
+  }
+  setAlbum(album) {
+    this.album = album;
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host { display: block; background: var(--surface);
+          border: 1px solid var(--border); border-radius: var(--radius);
+          overflow: hidden; cursor: pointer; }
+        :host(:hover) { border-color: var(--accent); }
+        .cover { aspect-ratio: 4/3; background: var(--surface-2);
+          display: flex; align-items: center; justify-content: center;
+          color: var(--muted); font-size: 2rem; overflow: hidden; }
+        .cover img { width: 100%; height: 100%; object-fit: cover;
+          opacity: 0; transition: opacity .35s; }
+        .cover img.shown { opacity: 1; }
+        .body { padding: .6rem .8rem; }
+        .name { font-weight: 600; white-space: nowrap; overflow: hidden;
+          text-overflow: ellipsis; }
+        .count { color: var(--muted); font-size: .85rem; }
+      </style>
+      <div class="cover">▦</div>
+      <div class="body"><div class="name"></div>
+      <div class="count"></div></div>`;
+    this.shadowRoot.querySelector(".name").textContent = album.name;
+    this.shadowRoot.querySelector(".name").title = album.name;
+    this.shadowRoot.querySelector(".count").textContent =
+      album.entries.length.toLocaleString() + " items";
+    this.addEventListener("click", () => {
+      this.dispatchEvent(new CustomEvent("album-open", {
+        bubbles: true, composed: true, detail: { album: this.album },
+      }));
+    });
+  }
+  connectedCallback() { tileObserver.observe(this); }
+  disconnectedCallback() {
+    tileObserver.unobserve(this);
+    loader.withdraw(this);
+  }
+  nearViewport() {
+    const r = this.getBoundingClientRect();
+    return r.bottom > -window.innerHeight * 0.6
+      && r.top < window.innerHeight * 1.6;
+  }
+  centreDistance(centre) {
+    const r = this.getBoundingClientRect();
+    return Math.abs(r.top + r.height / 2 - centre);
+  }
+  startLoad() {
+    const cover = this.album && this.album.cover;
+    if (!cover || this.coverLoaded || !IMAGE_TYPES.has(cover.type)) return;
+    this.coverLoaded = true;
+    loader.active++;
+    const img = new Image();
+    img.decoding = "async";
+    img.alt = "";
+    img.onload = () => {
+      const box = this.shadowRoot.querySelector(".cover");
+      box.textContent = "";
+      box.appendChild(img);
+      requestAnimationFrame(() => img.classList.add("shown"));
+      loader.active--; loader.pump();
+    };
+    img.onerror = () => { loader.active--; loader.pump(); };
+    img.src = encodePath(cover.path);
+  }
+  abandonLoad() { /* cover loads are small; let them finish */ }
+}
+customElements.define("album-card", AlbumCard);
+
+/* ---- <lightbox-viewer> ---------------------------------------------- */
+class LightboxViewer extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this.entries = [];
+    this.index = -1;
+    this.openState = false;
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host { display: none; position: fixed; inset: 0; z-index: 50;
+          background: rgba(8,9,12,.96); }
+        :host(.open) { display: block; }
+        .stage { position: absolute; inset: 0; display: flex;
+          align-items: center; justify-content: center; }
+        img, video { max-width: 96vw; max-height: 92vh; object-fit: contain;
+          transition: transform .32s ease, opacity .32s ease; }
+        .placeholder { color: var(--muted); text-align: center;
+          padding: 2rem; max-width: 560px; }
+        .placeholder .name { color: var(--text); font-weight: 600;
+          word-break: break-all; }
+        button { position: absolute; z-index: 2; background: rgba(20,22,28,.8);
+          color: var(--text); border: 1px solid var(--border);
+          border-radius: 8px; padding: .5rem .8rem; cursor: pointer;
+          font: inherit; }
+        .close { top: 1rem; right: 1rem; }
+        .prev { left: 1rem; top: 50%; transform: translateY(-50%); }
+        .next { right: 1rem; top: 50%; transform: translateY(-50%); }
+        .info-btn { top: 1rem; left: 1rem; }
+        .panel { position: absolute; left: 0; right: 0; bottom: 0;
+          background: rgba(15,17,22,.92); color: var(--text);
+          padding: .8rem 1.2rem; font-size: .92rem; display: none; }
+        .panel.shown { display: block; }
+        .panel .row { color: var(--muted); margin-top: .2rem; }
+        .panel .title { font-weight: 600; word-break: break-all; }
+      </style>
+      <div class="stage"></div>
+      <button class="info-btn" title="Metadata (i)">ⓘ</button>
+      <button class="close" title="Close (Esc)">✕</button>
+      <button class="prev" title="Previous (←)">‹</button>
+      <button class="next" title="Next (→)">›</button>
+      <div class="panel"></div>`;
+    const root = this.shadowRoot;
+    root.querySelector(".close").addEventListener("click",
+      () => this.close());
+    root.querySelector(".prev").addEventListener("click",
+      () => this.step(-1));
+    root.querySelector(".next").addEventListener("click",
+      () => this.step(1));
+    root.querySelector(".info-btn").addEventListener("click",
+      () => this.togglePanel());
+    let touchX = null;
+    this.addEventListener("touchstart", e => {
+      touchX = e.changedTouches[0].clientX;
+    }, { passive: true });
+    this.addEventListener("touchend", e => {
+      if (touchX == null) return;
+      const dx = e.changedTouches[0].clientX - touchX;
+      if (Math.abs(dx) > 60) this.step(dx < 0 ? 1 : -1);
+      touchX = null;
+    }, { passive: true });
+  }
+  get isOpen() { return this.openState; }
+  open(entries, index, fromRect) {
+    this.entries = entries;
+    this.index = index;
+    this.openState = true;
+    this.classList.add("open");
+    this.render(fromRect);
+  }
+  close() {
+    this.openState = false;
+    this.classList.remove("open");
+    this.shadowRoot.querySelector(".stage").innerHTML = "";
+    this.dispatchEvent(new CustomEvent("lightbox-close",
+      { bubbles: true, composed: true }));
+  }
+  step(delta) {
+    const next = this.index + delta;
+    if (next < 0 || next >= this.entries.length) return;
+    this.index = next;
+    this.render(null);
+  }
+  togglePanel() {
+    this.shadowRoot.querySelector(".panel").classList.toggle("shown");
+  }
+  render(fromRect) {
+    const entry = this.entries[this.index];
+    const stage = this.shadowRoot.querySelector(".stage");
+    stage.innerHTML = "";
+    let media = null;
+    if (IMAGE_TYPES.has(entry.type)) {
+      media = document.createElement("img");
+      media.alt = entry.name;
+      media.src = encodePath(entry.path);
+    } else if (BROWSER_VIDEO.has(entry.type)) {
+      media = document.createElement("video");
+      media.controls = true;
+      media.autoplay = true;
+      media.src = encodePath(entry.path);
+    } else {
+      const box = document.createElement("div");
+      box.className = "placeholder";
+      box.innerHTML = '<div class="name"></div>'
+        + "<p>This format (" + entry.type.toUpperCase()
+        + ") can't play in the browser.</p>"
+        + '<p><a target="_blank" rel="noopener">Open original file</a></p>';
+      box.querySelector(".name").textContent = entry.name;
+      box.querySelector("a").href = encodePath(entry.path);
+      stage.appendChild(box);
+    }
+    if (media) {
+      stage.appendChild(media);
+      if (fromRect && media.tagName === "IMG") {
+        // FLIP: start at the tile's rect, animate to natural place.
+        media.style.opacity = "0";
+        media.addEventListener("load", () => {
+          const target = media.getBoundingClientRect();
+          const dx = fromRect.left + fromRect.width / 2
+            - (target.left + target.width / 2);
+          const dy = fromRect.top + fromRect.height / 2
+            - (target.top + target.height / 2);
+          const scale = Math.max(fromRect.width / target.width, 0.05);
+          media.style.transform =
+            `translate(${dx}px, ${dy}px) scale(${scale})`;
+          media.style.opacity = "1";
+          requestAnimationFrame(() => {
+            media.style.transform = "";
+          });
+        }, { once: true });
+      }
+    }
+    const panel = this.shadowRoot.querySelector(".panel");
+    const rows = [
+      formatDate(entry.taken) + " · " + formatSize(entry.size)
+        + " · " + entry.type.toUpperCase()
+        + " · " + (this.index + 1) + " / " + this.entries.length,
+      entry.people.length ? "People: " + entry.people.join(", ") : "",
+      entry.description,
+      entry.albums.length ? "Albums: " + entry.albums.join(", ") : "",
+      entry.path,
+    ].filter(Boolean);
+    panel.innerHTML = '<div class="title"></div>'
+      + rows.map(() => '<div class="row"></div>').join("");
+    panel.querySelector(".title").textContent = entry.name;
+    [...panel.querySelectorAll(".row")].forEach((el, i) => {
+      el.textContent = rows[i];
+    });
+  }
+}
+customElements.define("lightbox-viewer", LightboxViewer);
+
+/* ---- app ------------------------------------------------------------- */
+const main = document.getElementById("main");
+const bar = document.getElementById("bar");
+const lightbox = document.getElementById("lightbox");
+let library = null;
+let albumSort = "recent";   // or "name"
+let currentList = [];       // entries behind the visible grid (lightbox)
+let renderState = null;     // { sections, flat, rendered, sentinel }
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text != null) node.textContent = text;
+  return node;
+}
+
+function setBar({ title, back, search }) {
+  bar.innerHTML = "";
+  if (back) {
+    const btn = el("button", "", "← Back");
+    btn.addEventListener("click", () => { location.hash = back; });
+    bar.appendChild(btn);
+  }
+  bar.appendChild(el("h1", "", title));
+  bar.appendChild(el("div", "spacer"));
+  if (search) {
+    const input = document.createElement("input");
+    input.type = "search";
+    input.placeholder = "Search name, album, person, date…";
+    input.setAttribute("aria-label", "Search");
+    input.addEventListener("keydown", e => {
+      if (e.key === "Enter" && input.value.trim()) {
+        location.hash = "#/search/" + encodeURIComponent(input.value.trim());
+      }
+    });
+    bar.appendChild(input);
+  }
+}
+
+/* Batched grid rendering with optional Year/Month sections.
+   sections: [{ year, months: [{ month, entries }] }] or null for flat.
+   Only ~200 tiles are added per batch; a sentinel triggers the next. */
+function renderGrid(sections, flatEntries, routeBase) {
+  main.innerHTML = "";
+  const flat = [];
+  const plan = [];  // {kind:'year'|'month'|'entry', ...}
+  if (sections) {
+    for (const year of sections) {
+      plan.push({ kind: "year", label: year.year });
+      for (const month of year.months) {
+        plan.push({ kind: "month", label: month.month, year: year.year });
+        for (const entry of month.entries) {
+          plan.push({ kind: "entry", entry, index: flat.length });
+          flat.push(entry);
+        }
+      }
+    }
+  } else {
+    for (const entry of flatEntries) {
+      plan.push({ kind: "entry", entry, index: flat.length });
+      flat.push(entry);
+    }
+  }
+  currentList = flat;
+  if (!flat.length) {
+    main.appendChild(el("p", "status", "Nothing here."));
+    return;
+  }
+  const sentinel = el("div", "sentinel");
+  main.appendChild(sentinel);
+  renderState = { plan, pos: 0, grid: null, sentinel, routeBase };
+  appendBatch();
+  const observer = new IntersectionObserver(records => {
+    if (records.some(r => r.isIntersecting)) appendBatch();
+  }, { rootMargin: "120% 0px" });
+  observer.observe(sentinel);
+  renderState.observer = observer;
+}
+
+function appendBatch() {
+  const state = renderState;
+  if (!state) return;
+  const BATCH = 200;
+  let added = 0;
+  while (state.pos < state.plan.length && added < BATCH) {
+    const item = state.plan[state.pos++];
+    if (item.kind === "year") {
+      const h = el("h2", "section-year");
+      const a = el("a", "", item.label);
+      a.href = state.routeBase + "/" + encodeURIComponent(item.label);
+      a.id = "section-" + item.label;
+      h.appendChild(a);
+      main.insertBefore(h, state.sentinel);
+      state.grid = null;
+    } else if (item.kind === "month") {
+      const h = el("h3", "section-month");
+      const label = item.month === "unknown" ? "Unknown month"
+        : new Date(item.month + "-01T00:00:00Z").toLocaleDateString(
+            undefined, { month: "long", year: "numeric", timeZone: "UTC" });
+      const a = el("a", "", label);
+      a.href = state.routeBase + "/" + encodeURIComponent(item.label);
+      a.id = "section-" + item.label;
+      h.appendChild(a);
+      main.insertBefore(h, state.sentinel);
+      state.grid = null;
+    } else {
+      if (!state.grid) {
+        state.grid = el("div", "grid");
+        main.insertBefore(state.grid, state.sentinel);
+      }
+      const tile = document.createElement("photo-tile");
+      tile.dataset.index = item.index;
+      tile.setEntry(item.entry);
+      state.grid.appendChild(tile);
+      added++;
+    }
+  }
+  if (state.pos >= state.plan.length && state.observer) {
+    state.observer.disconnect();
+  }
+  loader.pump();
+}
+
+function scrollToSection(section) {
+  if (!section) return;
+  // Render batches until the section exists (or the plan is exhausted).
+  let guard = 0;
+  while (!document.getElementById("section-" + section)
+         && renderState && renderState.pos < renderState.plan.length
+         && guard++ < 10000) {
+    appendBatch();
+  }
+  const target = document.getElementById("section-" + section);
+  if (target) target.scrollIntoView();
+}
+
+function viewAlbums() {
+  setBar({ title: "Albums", search: true });
+  main.innerHTML = "";
+  const tabs = el("div", "tabs");
+  const mkTab = (label, value) => {
+    const btn = el("button", "", label);
+    btn.setAttribute("aria-pressed", String(albumSort === value));
+    btn.addEventListener("click", () => { albumSort = value; viewAlbums(); });
+    return btn;
+  };
+  tabs.append(mkTab("Recent first", "recent"), mkTab("Name", "name"));
+  const yearsBtn = el("button", "", "Years →");
+  yearsBtn.addEventListener("click", () => { location.hash = "#/years"; });
+  tabs.appendChild(yearsBtn);
+  main.appendChild(tabs);
+  const albums = [...library.albums];
+  if (library.noAlbum.entries.length) albums.push(library.noAlbum);
+  albums.sort(albumSort === "name"
+    ? (a, b) => a.name.localeCompare(b.name)
+    : (a, b) => b.latest - a.latest || a.name.localeCompare(b.name));
+  const grid = el("div", "albums");
+  grid.style.marginTop = "1rem";
+  for (const album of albums) {
+    const card = document.createElement("album-card");
+    card.setAlbum(album);
+    grid.appendChild(card);
+  }
+  main.appendChild(grid);
+}
+
+function viewYears() {
+  setBar({ title: "Years", back: "#/", search: true });
+  main.innerHTML = "";
+  const grid = el("div", "albums");
+  for (const year of library.years) {
+    const card = document.createElement("album-card");
+    card.setAlbum(year);
+    grid.appendChild(card);
+  }
+  main.appendChild(grid);
+}
+
+function findBucket(name) {
+  if (name === "No Album") return library.noAlbum;
+  return library.albums.find(a => a.name === name)
+    || library.years.find(y => y.name === name) || null;
+}
+
+function viewAlbum(name, section) {
+  const bucket = findBucket(name);
+  if (!bucket) {
+    setBar({ title: name, back: "#/", search: true });
+    main.innerHTML = "";
+    main.appendChild(el("p", "status", "Album not found: " + name));
+    return;
+  }
+  setBar({ title: bucket.name, back: "#/", search: true });
+  renderGrid(groupByYearMonth(bucket.entries), null,
+    "#/album/" + encodeURIComponent(bucket.name));
+  scrollToSection(section);
+}
+
+function viewSearch(query) {
+  setBar({ title: "Search: " + query, back: "#/", search: true });
+  const results = searchLibrary(library, query);
+  renderGrid(groupByYearMonth(results), null,
+    "#/search/" + encodeURIComponent(query));
+}
+
+function route() {
+  if (!library) return;
+  if (renderState && renderState.observer) renderState.observer.disconnect();
+  renderState = null;
+  const hash = location.hash || "#/";
+  const parts = hash.replace(/^#\//, "").split("/")
+    .map(s => decodeURIComponent(s));
+  window.scrollTo(0, 0);
+  if (parts[0] === "album" && parts[1]) viewAlbum(parts[1], parts[2]);
+  else if (parts[0] === "years") viewYears();
+  else if (parts[0] === "search" && parts[1]) viewSearch(parts[1]);
+  else viewAlbums();
+}
+
+document.addEventListener("album-open", e => {
+  location.hash = "#/album/" + encodeURIComponent(e.detail.album.name);
+});
+document.addEventListener("tile-open", e => {
+  const index = currentList.indexOf(e.detail.entry);
+  lightbox.open(currentList, Math.max(index, 0),
+    e.detail.tile.getBoundingClientRect());
+});
+document.addEventListener("keydown", e => {
+  if (e.target && e.target.tagName === "INPUT") return;
+  if (e.key === "Escape") {
+    if (lightbox.isOpen) lightbox.close();
+    else if (location.hash && location.hash !== "#/") location.hash = "#/";
+  } else if (lightbox.isOpen && e.key === "ArrowLeft") lightbox.step(-1);
+  else if (lightbox.isOpen && e.key === "ArrowRight") lightbox.step(1);
+  else if (lightbox.isOpen && (e.key === "i" || e.key === "I")) {
+    lightbox.togglePanel();
+  }
+});
+window.addEventListener("hashchange", route);
+
+/* ---- loading -------------------------------------------------------- */
+function start(indexText, infoText) {
+  library = buildLibrary(parseIndexTsv(indexText),
+                         parseImageInfoTsv(infoText));
+  route();
+}
+
+function askForFiles(message) {
+  setBar({ title: "Photo Library" });
+  main.innerHTML = "";
+  const zone = el("div", "dropzone");
+  zone.innerHTML = "<p></p><p>Drop <strong>index.tsv</strong> and "
+    + "<strong>imageInfo.tsv</strong> here, or</p>";
+  zone.querySelector("p").textContent = message;
+  const picker = document.createElement("input");
+  picker.type = "file";
+  picker.multiple = true;
+  picker.accept = ".tsv,text/tab-separated-values";
+  zone.appendChild(picker);
+  main.appendChild(zone);
+  const texts = {};
+  async function take(files) {
+    for (const file of files) {
+      if (/imageinfo/i.test(file.name)) texts.info = await file.text();
+      else if (/index/i.test(file.name)) texts.index = await file.text();
+    }
+    if (texts.index && texts.info) start(texts.index, texts.info);
+    else zone.querySelector("p").textContent =
+      "Got one file — still need the other (index.tsv + imageInfo.tsv).";
+  }
+  picker.addEventListener("change", () => take([...picker.files]));
+  zone.addEventListener("dragover", e => {
+    e.preventDefault(); zone.classList.add("drag");
+  });
+  zone.addEventListener("dragleave", () => zone.classList.remove("drag"));
+  zone.addEventListener("drop", e => {
+    e.preventDefault();
+    zone.classList.remove("drag");
+    take([...e.dataTransfer.files]);
+  });
+}
+
+(async function load() {
+  try {
+    const [indexRes, infoRes] = await Promise.all([
+      fetch("index.tsv"), fetch("imageInfo.tsv"),
+    ]);
+    if (!indexRes.ok || !infoRes.ok) throw new Error("fetch failed");
+    start(await indexRes.text(), await infoRes.text());
+  } catch (err) {
+    askForFiles("Couldn't fetch index.tsv / imageInfo.tsv next to this "
+      + "file (normal when opened via file://).");
+  }
+})();
+
+}
+</script>
+</body>
+</html>

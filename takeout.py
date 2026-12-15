@@ -10,11 +10,15 @@ Pipeline:
           with its original name.
   verify  check the library index against the tree on disk.
   report  duplicate statistics for a manifest.
+  info    (re)generate imageInfo.tsv metadata for an existing library.
 
 Library layout:
   library/objects/<aa>/<sha256><ext>   real files (content-addressed)
   library/Google Photos/<folder>/<name>  relative symlinks to objects
   library/index.tsv                     path<TAB>sha256 per symlink, sorted
+  library/imageInfo.tsv                 per-media metadata keyed by hash:
+                                        hash, size, taken, type, people,
+                                        description (see README)
 
 Safety: apply is idempotent and additive. It never deletes anything and
 never overwrites an existing file or symlink that does not match the plan.
@@ -29,6 +33,7 @@ Requires Python 3.9+, standard library only.
 """
 import argparse
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -43,6 +48,8 @@ STRIP_PREFIX = "Takeout/Google Photos/"
 TREE_PREFIX = "Google Photos/"
 SIDECAR_SUFFIX = ".supplemental-metadata.json"
 INDEX_NAME = "index.tsv"
+INFO_NAME = "imageInfo.tsv"
+INFO_FIELDS = ("hash", "size", "taken", "type", "people", "description")
 PARTIAL_MARK = ".partial-"
 
 
@@ -644,15 +651,239 @@ def apply(library_dir, manifest_path, archive_paths, dry_run):
         entries[link["path"]] = link["sha"]
     write_index(library_dir, sorted(entries.items()))
 
+    sizes = {sha: obj["size"] for sha, obj in plan.objects.items()}
+    info_total, info_added = update_image_info(
+        library_dir, sorted(entries.items()), sizes)
+
     print("TOTAL: {:,} objects extracted ({:.1f} GB), {:,} symlinks "
           "created, {:,} index entries".format(
               extracted, extracted_bytes / 1e9, created, len(entries)))
+    print("imageInfo.tsv: {:,} media rows ({:,} new)".format(
+        info_total, info_added))
     print("Run `verify` to check the finished library.")
     return 0
 
 
 
-# -
+# --------------------------------------------------------------------------
+# imageInfo.tsv (per-media metadata, keyed by hash)
+# --------------------------------------------------------------------------
+#
+# index.tsv is the structural record (path -> hash) and its format is
+# frozen. Metadata lives separately in imageInfo.tsv, one row per unique
+# media file: hash, size, taken, type, people, description.
+#   taken       photoTakenTime epoch seconds from the JSON sidecar,
+#               empty when no sidecar (or no timestamp) is available
+#   type        filename extension, lowercase, no dot
+#   people      ';'-joined names from sidecars
+#   description first non-empty sidecar description
+# Fields are TSV-escaped (\\, \t, \n, \r). Rows are sorted by hash.
+# Updates merge: existing rows are kept, blank fields may be filled in,
+# new hashes are added, nothing is removed.
+#
+# Sidecar pairing, per media tree path in index.tsv:
+#   <name>.supplemental-metadata.json          (normal, incl. our (n)
+#                                               numbering, which keeps
+#                                               media/sidecar prefix pairing)
+#   <stem>.supplemental-metadata.json          for -edited/_edited media,
+#                                               which share the original's
+#                                               sidecar
+#   <stem>.<ext>.supplemental-metadata(n).json Google's own numbering,
+#                                               where the (n) lands after
+#                                               'supplemental-metadata'
+# When several sidecars describe the same content (one per album
+# occurrence), people are unioned, the first non-empty description wins,
+# and the earliest non-zero taken timestamp wins.
+
+def tsv_escape(value):
+    return (str(value).replace("\\", "\\\\").replace("\t", "\\t")
+            .replace("\n", "\\n").replace("\r", "\\r"))
+
+
+def tsv_unescape(value):
+    out = []
+    i = 0
+    while i < len(value):
+        char = value[i]
+        if char == "\\" and i + 1 < len(value):
+            nxt = value[i + 1]
+            out.append({"t": "\t", "n": "\n", "r": "\r",
+                        "\\": "\\"}.get(nxt, nxt))
+            i += 2
+        else:
+            out.append(char)
+            i += 1
+    return "".join(out)
+
+
+def read_image_info(library_dir):
+    """Existing imageInfo.tsv -> {sha: {field: value}} ({} if none)."""
+    info_path = os.path.join(library_dir, INFO_NAME)
+    rows = {}
+    if not os.path.exists(info_path):
+        return rows
+    with open(info_path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            fields = [tsv_unescape(f) for f in line.split("\t")]
+            if len(fields) != len(INFO_FIELDS):
+                raise PlanError("malformed imageInfo line: %r" % line)
+            row = dict(zip(INFO_FIELDS, fields))
+            rows[row["hash"]] = row
+    return rows
+
+
+def write_image_info(library_dir, rows):
+    """Atomically replace imageInfo.tsv (temp file + rename)."""
+    info_path = os.path.join(library_dir, INFO_NAME)
+    tmp = info_path + PARTIAL_MARK + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("# takeout library image info, one row per unique "
+                 "media file\n")
+        fh.write("# " + "\t".join(INFO_FIELDS) + "\n")
+        fh.write("# taken = photoTakenTime epoch seconds (may be empty); "
+                 "people ';'-joined; fields TSV-escaped\n")
+        for sha in sorted(rows):
+            row = rows[sha]
+            fh.write("\t".join(tsv_escape(row.get(field, ""))
+                                for field in INFO_FIELDS) + "\n")
+    os.rename(tmp, info_path)
+
+
+def sidecar_candidates(media_path):
+    """Index paths that may hold this media file's JSON sidecar."""
+    directory, _, name = media_path.rpartition("/")
+    prefix = directory + "/" if directory else ""
+    candidates = [media_path + SIDECAR_SUFFIX]
+    stem, dot, ext = name.rpartition(".")
+    if dot:
+        for marker in ("-edited", "_edited"):
+            if stem.endswith(marker):
+                candidates.append(prefix + stem[:-len(marker)]
+                                  + "." + ext + SIDECAR_SUFFIX)
+        match = NUMBERED_RE.match(stem)
+        if match:
+            # Google's numbering: IMG(1).jpg pairs with
+            # IMG.jpg.supplemental-metadata(1).json
+            candidates.append(
+                "%s%s.%s.supplemental-metadata(%s).json"
+                % (prefix, match.group(1), ext, match.group(2)))
+    return candidates
+
+
+def compute_image_info(library_dir, entries, sizes=None):
+    """Metadata rows for every media hash in index entries.
+
+    entries: [(tree path, sha)]. sizes: optional {sha: size} (from a
+    manifest plan); otherwise object file sizes on disk are used.
+    Sidecar JSON is read from the object store.
+    """
+    by_path = {}
+    by_folded_path = {}
+    for path, sha in entries:
+        by_path[path] = sha
+        by_folded_path.setdefault(fold(path), sha)
+    on_disk = scan_objects(library_dir)
+    sidecar_cache = {}
+
+    def sidecar_json(sha):
+        if sha not in sidecar_cache:
+            data = None
+            name = on_disk.get(sha)
+            if name is not None:
+                full = os.path.join(library_dir, "objects", sha[:2], name)
+                try:
+                    with open(full, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                except (OSError, ValueError):
+                    data = None
+            sidecar_cache[sha] = data if isinstance(data, dict) else None
+        return sidecar_cache[sha]
+
+    rows = {}
+    for path, sha in entries:
+        name = path.rpartition("/")[2]
+        ext = os.path.splitext(name)[1].lower()
+        if ext == ".json":
+            continue  # sidecars/album metadata are not media rows
+        row = rows.get(sha)
+        if row is None:
+            if sizes is not None and sha in sizes:
+                size = sizes[sha]
+            elif sha in on_disk:
+                size = os.path.getsize(os.path.join(
+                    library_dir, "objects", sha[:2], on_disk[sha]))
+            else:
+                size = ""
+            row = {"hash": sha, "size": str(size), "taken": "",
+                   "type": ext.lstrip("."), "people": "",
+                   "description": "", "_people": []}
+            rows[sha] = row
+        for candidate in sidecar_candidates(path):
+            sidecar_sha = by_path.get(candidate)
+            if sidecar_sha is None:
+                sidecar_sha = by_folded_path.get(fold(candidate))
+            if sidecar_sha is None:
+                continue
+            data = sidecar_json(sidecar_sha)
+            if data is None:
+                continue
+            taken = data.get("photoTakenTime") or {}
+            timestamp = taken.get("timestamp") if isinstance(
+                taken, dict) else None
+            try:
+                timestamp = int(timestamp)
+            except (TypeError, ValueError):
+                timestamp = 0
+            if timestamp > 0 and (not row["taken"]
+                                  or timestamp < int(row["taken"])):
+                row["taken"] = str(timestamp)
+            for person in data.get("people") or []:
+                pname = person.get("name") if isinstance(person, dict) \
+                    else None
+                if pname and pname not in row["_people"]:
+                    row["_people"].append(pname)
+            if not row["description"] and data.get("description"):
+                row["description"] = str(data["description"])
+            break  # first paired sidecar per occurrence is authoritative
+    for row in rows.values():
+        row["people"] = ";".join(row.pop("_people"))
+    return rows
+
+
+def update_image_info(library_dir, entries, sizes=None):
+    """Merge freshly computed rows into imageInfo.tsv; write atomically.
+
+    Existing rows are kept (blank fields filled from computed data),
+    new hashes added, nothing removed. Returns (total, added).
+    """
+    existing = read_image_info(library_dir)
+    computed = compute_image_info(library_dir, entries, sizes)
+    added = 0
+    for sha, row in computed.items():
+        if sha not in existing:
+            existing[sha] = row
+            added += 1
+        else:
+            for field in INFO_FIELDS:
+                if not existing[sha].get(field) and row.get(field):
+                    existing[sha][field] = row[field]
+    write_image_info(library_dir, existing)
+    return len(existing), added
+
+
+def info(library_dir):
+    entries = read_index(library_dir)
+    if not entries:
+        raise PlanError("no index entries in %s" % library_dir)
+    total, added = update_image_info(library_dir, entries)
+    print("imageInfo.tsv: {:,} media rows ({:,} new)".format(total, added))
+    return 0
+
+
+# --------------------------------------------------------------------------
 # Verify
 # --------------------------------------------------------------------------
 
@@ -743,6 +974,10 @@ def main(argv=None):
     p.add_argument("--dry-run", action="store_true",
                    help="print the plan and write nothing")
 
+    p = sub.add_parser("info", help="(re)generate imageInfo.tsv metadata "
+                                    "for an existing library")
+    p.add_argument("library")
+
     p = sub.add_parser("verify", help="check a library against its index")
     p.add_argument("library")
     p.add_argument("--hashes", action="store_true",
@@ -765,6 +1000,8 @@ def main(argv=None):
         if args.command == "apply":
             return apply(args.library, args.manifest, args.archives,
                          args.dry_run)
+        if args.command == "info":
+            return info(args.library)
         if args.command == "verify":
             return verify(args.library, args.hashes)
     except PlanError as exc:

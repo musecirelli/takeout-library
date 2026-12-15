@@ -33,6 +33,11 @@ Python 3.9 or newer, standard library only. No installation step.
 #    --hashes additionally re-hashes every object.
 ./takeout.py verify ~/library
 ./takeout.py verify --hashes ~/library
+
+# (Re)generate imageInfo.tsv metadata for an existing library.
+# apply maintains it automatically; this is for libraries built
+# before it existed, and needs no archives.
+./takeout.py info ~/library
 ```
 
 Archives are streamed sequentially in the order given; list them in export
@@ -47,6 +52,10 @@ library/
   Google Photos/Photos from YYYY/<name> relative symlinks to objects
   index.tsv                             one line per symlink:
                                         <tree path>\t<sha256>, sorted
+  imageInfo.tsv                         one line per unique media file:
+                                        hash, size, taken, type, people,
+                                        description (tab-separated)
+  photoLibraryViewer.html               copy in from this repo to browse
 ```
 
 - Objects are sharded by the first two hex digits of the SHA-256 so no
@@ -58,6 +67,47 @@ library/
   tree can be rebuilt from `objects/` + `index.tsv` alone.
 - Archive paths outside `Takeout/Google Photos/` keep their full path in
   the tree.
+- `index.tsv` is the structural record and its format is frozen.
+  Metadata lives in `imageInfo.tsv`, keyed by hash: `size` in bytes,
+  `taken` as photoTakenTime epoch seconds from the JSON sidecar (empty
+  when unavailable), `type` as the lowercase extension, `people`
+  `;`-joined, and `description`. Fields are TSV-escaped (`\\`, `\t`,
+  `\n`, `\r`). Updates merge like the library itself: existing rows are
+  kept, new hashes added, nothing removed. Sidecar pairing covers the
+  normal `<name>.supplemental-metadata.json`, `-edited`/`_edited` media
+  sharing the original's sidecar, and Google's own
+  `.supplemental-metadata(n).json` numbering. When several sidecars
+  describe the same content, people are unioned, the first non-empty
+  description wins, and the earliest non-zero taken timestamp wins.
+
+## Viewer
+
+`photoLibraryViewer.html` is a single-file, dependency-free viewer
+(vanilla HTML/CSS/JS, web components). There is no build step and no
+thumbnail generation: content is generated at runtime from `index.tsv`
+joined with `imageInfo.tsv` on hash.
+
+```sh
+cp photoLibraryViewer.html ~/library/
+cd ~/library && python3 -m http.server 8000
+# open http://localhost:8000/photoLibraryViewer.html
+```
+
+Any static server that follows symlinks works. Opened via `file://`,
+browsers block fetching the TSVs, so the page asks you to drop or pick
+`index.tsv` and `imageInfo.tsv`; keep the HTML file in the library root
+so image paths resolve relative to it either way.
+
+Features: albums page (cover = first media in the album, plus a
+"No Album" album for content only in date folders), a Years view,
+album pages grouped Year → Month → day with linkable section URLs
+(`#/album/<name>/2022-08`), infinite scroll in batches, search across
+filename/album/people/description/date, and a fullscreen lightbox
+(Esc/arrow keys, metadata panel). Tiles show a metadata info card and
+load the original image only once scrolling stops and the tile is in
+or near the viewport — at most six loads at a time, nearest the
+viewport centre first. Videos get a play badge and play in the
+lightbox; formats browsers can't display keep their info card.
 
 ## Updating from a newer export
 
@@ -127,9 +177,12 @@ or O(object bytes) with `--hashes`.
 
 ```sh
 python3 -m unittest discover
+node --test tests/viewer.test.js   # viewer data logic, if Node exists
 ```
 
 Tests build synthetic `.tgz` archives in a temp directory and cover
 cross-album deduplication, same-path and case-variant collisions, sidecar
 numbering, idempotent re-runs, delta updates without renumbering,
-dry-run, verify failure detection, overwrite refusal, and crash resume.
+dry-run, verify failure detection, overwrite refusal, crash resume, and
+imageInfo generation/merging. The Node tests cover the viewer's TSV
+parsing, album/No-Album derivation, grouping, and search.

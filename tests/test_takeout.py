@@ -40,7 +40,7 @@ def snapshot(root):
     return result
 
 
-class TakeoutTest(unittest.TestCase):
+class TakeoutBase(object):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="takeout-test-")
         self.library = os.path.join(self.tmp, "library")
@@ -65,6 +65,7 @@ class TakeoutTest(unittest.TestCase):
     def index(self):
         return dict(takeout.read_index(self.library))
 
+class TakeoutTest(TakeoutBase, unittest.TestCase):
     def test_duplicate_across_albums_one_object(self):
         photo = b"JPEGDATA-1" * 100
         a = self.archive("part1.tgz", [
@@ -264,6 +265,117 @@ class TakeoutTest(unittest.TestCase):
         self.assertEqual(
             takeout.apply(self.library, self.manifest, [a, b], False), 0)
         self.assertEqual(snapshot(self.library), before)
+
+
+def sidecar(title, taken=None, people=(), description=""):
+    import json
+    data = {"title": title, "description": description,
+            "people": [{"name": p} for p in people]}
+    if taken is not None:
+        data["photoTakenTime"] = {"timestamp": str(taken)}
+    return json.dumps(data).encode()
+
+
+class ImageInfoTest(TakeoutBase, unittest.TestCase):
+    def info_rows(self):
+        return takeout.read_image_info(self.library)
+
+    def test_image_info_generated_on_apply(self):
+        photo = b"JPEGDATA" * 100
+        a = self.archive("part1.tgz", [
+            (GP + "Album/IMG_1.jpg", photo),
+            (GP + "Album/IMG_1.jpg.supplemental-metadata.json",
+             sidecar("IMG_1.jpg", taken=1671824266,
+                     people=["Athena Cirelli", "Anthony Cirelli"],
+                     description="Birthday\tcake\n2022")),
+            (GP + "Photos from 2022/IMG_1.jpg", photo),
+            (GP + "Photos from 2022/IMG_1.jpg.supplemental-metadata.json",
+             sidecar("IMG_1.jpg", taken=1671824266,
+                     people=["Athena Cirelli"])),
+            (GP + "Album/metadata.json", b'{"title": "Album"}'),
+        ])
+        self.assertEqual(self.scan_apply([a]), 0)
+        rows = self.info_rows()
+        # One row for the media content; sidecars/metadata get none.
+        self.assertEqual(len(rows), 1)
+        row = next(iter(rows.values()))
+        self.assertEqual(row["size"], str(len(photo)))
+        self.assertEqual(row["taken"], "1671824266")
+        self.assertEqual(row["type"], "jpg")
+        self.assertEqual(row["people"], "Athena Cirelli;Anthony Cirelli")
+        # TSV escaping round-trips tabs/newlines in descriptions.
+        self.assertEqual(row["description"], "Birthday\tcake\n2022")
+
+    def test_info_command_regenerates_without_archives(self):
+        photo = b"photo" * 100
+        a = self.archive("part1.tgz", [
+            (GP + "Album/IMG.jpg", photo),
+            (GP + "Album/IMG.jpg.supplemental-metadata.json",
+             sidecar("IMG.jpg", taken=1600000000, people=["Steve"])),
+        ])
+        self.assertEqual(self.scan_apply([a]), 0)
+        os.unlink(os.path.join(self.library, "imageInfo.tsv"))
+        self.assertEqual(takeout.info(self.library), 0)
+        rows = self.info_rows()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(next(iter(rows.values()))["taken"], "1600000000")
+
+    def test_no_sidecar_and_edited_shares_sidecar(self):
+        a = self.archive("part1.tgz", [
+            (GP + "Album/IMG.jpg", b"orig" * 100),
+            (GP + "Album/IMG.jpg.supplemental-metadata.json",
+             sidecar("IMG.jpg", taken=1500000000)),
+            (GP + "Album/IMG-edited.jpg", b"edit" * 100),
+            (GP + "Album/NOJSON.jpg", b"bare" * 100),
+        ])
+        self.assertEqual(self.scan_apply([a]), 0)
+        rows = self.info_rows()
+        self.assertEqual(len(rows), 3)
+        takens = sorted(r["taken"] for r in rows.values())
+        # Original + edited share the sidecar; bare file has no date.
+        self.assertEqual(takens, ["", "1500000000", "1500000000"])
+
+    def test_image_info_delta_merge_keeps_rows(self):
+        a = self.archive("export1.tgz", [
+            (GP + "Album/IMG_1.jpg", b"one" * 100),
+            (GP + "Album/IMG_1.jpg.supplemental-metadata.json",
+             sidecar("IMG_1.jpg", taken=1400000000, people=["A"])),
+        ])
+        self.assertEqual(self.scan_apply([a]), 0)
+        before = self.info_rows()
+        b = self.archive("export2.tgz", [
+            (GP + "Album/IMG_1.jpg", b"one" * 100),
+            (GP + "Album/IMG_1.jpg.supplemental-metadata.json",
+             sidecar("IMG_1.jpg", taken=1400000000, people=["A"])),
+            (GP + "Album/IMG_2.jpg", b"two" * 100),
+            (GP + "Album/IMG_2.jpg.supplemental-metadata.json",
+             sidecar("IMG_2.jpg", taken=1700000000, people=["B"])),
+        ])
+        manifest2 = os.path.join(self.tmp, "manifest2.db")
+        self.assertEqual(self.scan_apply([b], manifest2), 0)
+        after = self.info_rows()
+        self.assertEqual(len(after), len(before) + 1)
+        for sha, row in before.items():
+            self.assertEqual(after[sha], row)
+
+    def test_numbered_sidecar_pairing(self):
+        # Collision pair: each content keeps its own sidecar metadata.
+        a = self.archive("part1.tgz", [
+            (GP + "Sophie/IM000860.JPG", b"first" * 100),
+            (GP + "Sophie/IM000860.JPG.supplemental-metadata.json",
+             sidecar("IM000860.JPG", taken=1111111111, people=["First"])),
+        ])
+        b = self.archive("part2.tgz", [
+            (GP + "Sophie/IM000860.JPG", b"second" * 100),
+            (GP + "Sophie/IM000860.JPG.supplemental-metadata.json",
+             sidecar("IM000860.JPG", taken=1222222222, people=["Second"])),
+        ])
+        self.assertEqual(self.scan_apply([a, b]), 0)
+        rows = self.info_rows()
+        self.assertEqual(len(rows), 2)
+        by_people = {r["people"]: r["taken"] for r in rows.values()}
+        self.assertEqual(by_people,
+                         {"First": "1111111111", "Second": "1222222222"})
 
 
 if __name__ == "__main__":
